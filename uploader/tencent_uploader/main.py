@@ -622,6 +622,11 @@ class TencentBaseUploader(BaseVideoUploader):
             pass  # 静默不了就算了，下面还有重试兜底
 
     async def upload_video_file(self, page: Page, file_path: str) -> None:
+        if getattr(self, "publish_once", False):
+            if self._upload_started:
+                raise RuntimeError("单次模式禁止重复上传")
+            self._upload_started = True
+
         async def find_file_input():
             for fr in page.frames:  # 主 frame + 所有 iframe（视频号编辑器可能在 iframe 内）
                 try:
@@ -795,6 +800,8 @@ class TencentBaseUploader(BaseVideoUploader):
         try:
             entry = page.get_by_text("选择视频标注", exact=True).first
             if not await entry.count():
+                if getattr(self, "publish_once", False):
+                    raise RuntimeError("缺少视频标注入口")
                 tencent_logger.info(_msg("🧾", "当前页面未发现「视频标注」入口，跳过标注继续发布"))
                 return
             await entry.click()
@@ -805,6 +812,8 @@ class TencentBaseUploader(BaseVideoUploader):
             await page.wait_for_timeout(500)
             tencent_logger.success(_msg("🏷️", f"视频标注已选择：{label_text}"))
         except Exception as exc:
+            if getattr(self, "publish_once", False):
+                raise RuntimeError("无法设置视频标注，已停止") from exc
             tencent_logger.warning(_msg("😵", f"设置视频标注「{label_text}」失败，跳过继续发布：{exc}"))
 
     async def wait_for_upload_complete(
@@ -838,6 +847,8 @@ class TencentBaseUploader(BaseVideoUploader):
                     f"视频号上传超过 {timeout_seconds} 秒仍未完成（「发表」按钮一直不可用）"
                 )
             try:
+                if getattr(self, "publish_once", False) and await page.locator("div.status-msg.error:visible").count():
+                    raise RuntimeError("视频号上传失败，不重传")
                 publish_button = page.locator('div.form-btns button:has-text("发表"):visible').first
                 if await publish_button.count():
                     button_class = await publish_button.get_attribute("class")
@@ -860,6 +871,8 @@ class TencentBaseUploader(BaseVideoUploader):
                 upload_failed = await page.locator("div.status-msg.error").count()
                 delete_button = await page.locator('div.media-status-content div.tag-inner:has-text("删除")').count()
                 if upload_failed and delete_button:
+                    if getattr(self, "publish_once", False):
+                        raise RuntimeError("视频号上传失败，不重传")
                     retries += 1
                     if retries > max_retries:
                         try:
@@ -880,6 +893,22 @@ class TencentBaseUploader(BaseVideoUploader):
                 await asyncio.sleep(2)
 
     async def submit_publish(self, page: Page) -> None:
+        if getattr(self, "publish_once", False):
+            if self._submit_started:
+                raise RuntimeError("单次模式禁止重复发表")
+            self._submit_started = True
+            success = page.get_by_text("发表成功", exact=True)
+            if await success.is_visible() or await page.locator("div.status-msg.error:visible").count():
+                raise RuntimeError("发表前页面状态异常，已停止")
+            if not await page.get_by_text("含AI生成内容", exact=True).is_visible():
+                raise RuntimeError("未确认 AI 标注，已停止")
+            try:
+                await page.get_by_role("button", name="发表", exact=True).click(timeout=4000)
+                await success.wait_for(state="visible", timeout=10000)
+            except Exception as exc:
+                raise RuntimeError("视频号受理不明，请核对后台，禁止自动重试") from exc
+            return
+
         is_draft = getattr(self, "is_draft", False)
         # 先等待并清理遮罩/弹窗,再等发表按钮出现
         for wait_round in range(60):
@@ -956,6 +985,7 @@ class TencentVideo(TencentBaseUploader):
         debug: bool = DEBUG_MODE,
         headless: bool = LOCAL_CHROME_HEADLESS,
         collection_name: str | None = None,
+        publish_once: bool = False,
     ):
         super().__init__(
             publish_date=publish_date,
@@ -965,6 +995,8 @@ class TencentVideo(TencentBaseUploader):
             headless=headless,
             collection_name=collection_name,
         )
+        self.publish_once = publish_once
+        self._upload_started = self._submit_started = False
         self.title = title
         self.file_path = file_path
         self.tags = tags or []

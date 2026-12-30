@@ -46,6 +46,10 @@ def register(platform_parsers):
     tencent_upload_video_parser.add_argument("--category", help="Optional original content category")
     tencent_upload_video_parser.add_argument("--draft", action="store_true", help="Save as draft instead of publishing")
     tencent_upload_video_parser.add_argument("--collection", default=None, help="Optional collection name to add the work into (must already exist)")
+    tencent_upload_video_parser.add_argument(
+        "--publish-once", action="store_true",
+        help="Immediate only: no re-upload or second publish click per invocation; stop on unknown acceptance",
+    )
     add_runtime_flags(tencent_upload_video_parser)
 
 
@@ -67,6 +71,7 @@ class TencentVideoUploadRequest:
     debug: bool = True
     headless: bool = True
     collection_name: str | None = None
+    publish_once: bool = False
 
 
 async def login_tencent_account(account_name: str, headless: bool = True) -> dict:
@@ -82,6 +87,9 @@ async def check_tencent_account(account_name: str) -> bool:
 
 
 async def upload_tencent_video(request: TencentVideoUploadRequest) -> Path:
+    if request.publish_once and (request.is_draft or request.publish_date or
+                                 request.publish_strategy != TENCENT_PUBLISH_STRATEGY_IMMEDIATE):
+        raise ValueError("--publish-once cannot be combined with --draft or --schedule")
     account_file = resolve_account_file("tencent", request.account_name)
     is_ready = await tencent_setup(str(account_file), handle=False)
     if not is_ready:
@@ -111,6 +119,7 @@ async def upload_tencent_video(request: TencentVideoUploadRequest) -> Path:
         debug=request.debug,
         headless=request.headless,
         collection_name=request.collection_name,
+        publish_once=request.publish_once,
     )
     await app.tencent_upload_video()
     return account_file
@@ -150,6 +159,7 @@ async def run(args):
             debug=args.debug,
             headless=args.headless,
             collection_name=args.collection,
+            publish_once=getattr(args, "publish_once", False),
         )
         await upload_tencent_video(request)
         print(f"Tencent/WeChat Channels video upload submitted: {request.video_file}")

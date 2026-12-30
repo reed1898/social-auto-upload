@@ -11,11 +11,12 @@ from sau_commands import (
     hupu, facebook, facebook_page, instagram, youtube, baijiahao, dayu, xueqiu, zhihu, wechat,
 )
 from sau_commands.arguments import resolve_account_file
-from sau_commands import history
+from sau_commands import history, single
 
 
 PLATFORMS = {
     "history": history,
+    "single": single,
     "article": article,
     "douyin": douyin,
     "kuaishou": kuaishou,
