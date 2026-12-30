@@ -104,3 +104,90 @@ class HistoryTests(TestCase):
         page.locator.return_value.get_by_text.return_value.first.wait_for = mock.AsyncMock()
         with self.assertRaises(ValueError):
             asyncio.run(h.verify_identity(page, "示例"))
+
+    def test_safe_detail_links(self):
+        base = "https://creator.douyin.com/creator-micro/work-management/work-detail/"
+        item = "1234567890123456789"
+        self.assertEqual(h.detail_link("douyin", base + item + "?sample=omit"), (item, base + item))
+        self.assertIsNone(h.detail_link("douyin", base.replace(".com/", ".com.example/") + item))
+        xhs = "https://creator.xiaohongshu.com/statistics/note-detail?noteId=" + "c" * 24
+        self.assertEqual(h.detail_link("xiaohongshu", xhs), ("c" * 24, xhs))
+        self.assertIsNone(h.detail_link("xiaohongshu", xhs + "&unexpected=1"))
+        self.assertIsNone(h.detail_link("tencent", xhs))
+
+    def test_verify_each_metric(self):
+        row = dict(reads="100", likes="0", favorites="2", comments="4", shares="3")
+        labels = dict(reads="98", likes="0", favorites="2", comments="4")
+        self.assertEqual(h.compare_metrics(row, labels), "未确认 观看数、分享数")
+        self.assertIsNone(row["reads"])
+        self.assertIsNone(row["shares"])
+        self.assertEqual(row["likes"], "0")
+        self.assertEqual(row["comments"], "4")
+
+    def test_report_dir(self):
+        import openpyxl
+        inbox = self.root / "inbox"
+        inbox.mkdir(mode=0o700)
+        headings = ["视频号名称", "动态描述", "视频发布时间", "转发次数", "播放次数", "视频ID"]
+        data = ["示例", "作品甲", "2025-01-01 12:00", "0", "12", "001"]
+        book = openpyxl.Workbook()
+        book.active.append(["总计"])
+        sheet = book.create_sheet()
+        sheet.append(headings)
+        sheet.append(data)
+        book.save(inbox / "example.xlsx")
+        (inbox / "example.csv").write_text(",".join(headings) + "\n" + ",".join(data), encoding="gb18030")
+        (inbox / "summary.tsv").write_text("日期\t播放次数\n2025-01-01\t3")
+        (inbox / "skip.xlsx").symlink_to(inbox / "example.xlsx")
+        self.assertEqual(len(list(h.report_directory(inbox))), 2)
+        args = build_parser().parse_args(["history", "tencent", "--account", "示例",
+                                          "--published-only", "--report-dir", str(inbox)])
+        self.assertEqual(asyncio.run(h.run(args)), 0)
+        rows = json.loads(next(self.root.rglob("*.json")).read_text())
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["shares"], 0)
+        self.assertEqual(rows[0]["id"], "001")
+        self.assertIsNone(rows[0]["favorites"])
+        with self.assertRaises(ValueError):
+            h.deduplicate([rows[0], dict(rows[0], likes=10)])
+        inbox.chmod(0o755)
+        with self.assertRaises(ValueError):
+            list(h.report_directory(inbox))
+
+    def test_private_card_and_safe_detail(self):
+        item = "1" * 19
+        url = "https://creator.douyin.com/creator-micro/work-management/work-detail/" + item
+        raw = {"status": "已发布", "id": item, "title": "合成案例", "published_at": "2025年03月15日 11:00",
+               "_visibility": "私密", "_verified_detail": True, "url": url + "?sample=omit"}
+        row = h.normalize(raw, "douyin", "示例", "now")
+        self.assertEqual(row["url"], url)
+        with self.assertRaises(ValueError):
+            h.normalize(dict(raw, id="2" * 19), "douyin", "示例", "now")
+
+    def test_guard_rejects_login_and_wrong_host(self):
+        for url in ("https://creator.xiaohongshu.com/login", "https://example.org/"):
+            page = mock.Mock(url=url)
+            with self.assertRaises(ValueError):
+                asyncio.run(h.guard(page, "xiaohongshu"))
+
+    def test_fallback_dedup_does_not_mix_accounts(self):
+        data = {"platform": "tencent", "account": "示例", "id": None, "title": "示例作品",
+                "published_at": "2025-01-01", "plays": 12}
+        self.assertEqual(len(h.deduplicate([data, data.copy(), dict(data, account="另一个示例")])), 2)
+
+    def test_private_card_skips_detail_navigation(self):
+        page = mock.Mock(url=h.PAGES["douyin"])
+        cards = mock.Mock()
+        cards.all = mock.AsyncMock(return_value=[mock.Mock()])
+        row = {"title": "合成作品", "published_at": "2025年01月02日 10:20",
+               "_visibility": "私密", "plays": "-"}
+        with (mock.patch.object(h, "guard", new=mock.AsyncMock()),
+              mock.patch.object(h, "load_cards", new=mock.AsyncMock(return_value=cards)),
+              mock.patch.object(h, "douyin_card", new=mock.AsyncMock(return_value=row)),
+              mock.patch.object(h, "read_detail", new=mock.AsyncMock()) as details):
+            source, confirmed = asyncio.run(h.visible_rows(page, "douyin", "示例"))
+        details.assert_not_called()
+        result = h.normalize(source[0], "douyin", "示例", "now", confirmed)
+        self.assertIsNone(result["id"])
+        self.assertIsNone(result["url"])
+        self.assertIsNone(result["plays"])
